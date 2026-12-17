@@ -25,10 +25,22 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-# 默认输出根目录与 GitHub 速览根目录；可用环境变量或命令行参数覆盖，
-# 不改动这两处也能兼容原先「期刊速览 / WorkBuddy 工作区」的双目录布局。
-HOME = os.environ.get("DIGEST_HOME", "/home/ysgz/Documents/期刊速览")
-GH_ROOT = os.environ.get("DIGEST_GH_ROOT", "/home/ysgz/WorkBuddy/2026-12-05-04-36-14")
+def _read_user_config():
+    """读取 ~/.daily-digest/config.json（由 scripts/config.py 维护），读不到返回 {}。"""
+    p = os.path.abspath(os.path.expanduser(os.environ.get("DIGEST_CONFIG") or "~/.daily-digest/config.json"))
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+_CFG = _read_user_config()
+
+# 默认输出根目录与 GitHub 速览根目录，优先级：命令行参数 > 环境变量 > 用户配置 > 内置兜底。
+HOME = os.environ.get("DIGEST_HOME") or _CFG.get("out_dir") or "/home/ysgz/Documents/期刊速览"
+GH_ROOT = os.environ.get("DIGEST_GH_ROOT") or _CFG.get("gh_dir") or "/home/ysgz/WorkBuddy/2026-12-05-04-36-14"
 
 NEWS_RSS = "https://daily.juya.uk/rss.xml"
 NEWS_NAME = "AI 早报"
