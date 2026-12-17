@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把当天 arXiv / SCI / 中文核心 / GitHub 热门 四份速览 + 橘鸦 AI 早报 合成一个多标签单文件页面。
+"""把当天 arXiv / SCI / 中文核心 / GitHub 热门 四份速览 + AIHOT 24 小时动态 合成一个多标签单文件页面。
 
 设计要点：
 - 每个来源各自是一份完整的独立 HTML（含自己的样式与筛选脚本），直接内嵌会
@@ -9,21 +9,24 @@
 - 内容以 base64 存放并由前端解码写入 srcdoc，避开 data: URL 的浏览器限制，
   也避免转义把 </script> 之类打断。
 - 各源产物可以落在不同目录（GitHub 速览仍在它自己的工作区），由 root 指定。
-- 资讯（https://daily.juya.uk/rss.xml）没有独立渲染页，这里直接抓 RSS、解析成
-  结构化条目后原生渲染；抓取失败时退回本地缓存，页面上如实标注。
+- 资讯（AIHOT 公开 JSON 接口 https://aihot.news/api/v1/items，mode=all&window=24h）
+  没有独立渲染页，这里按 cursor 翻页抓全过去 24 小时的全部公开动态，归一化后
+  原生渲染；抓取失败时退回本地缓存，页面上如实标注。
 - 产物是单个 HTML 文件，零外部请求。
 """
 import argparse
 import base64
 import datetime as dt
+import gzip
 import html
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 
 def _read_user_config():
     """读取 ~/.daily-digest/config.json（由 scripts/config.py 维护），读不到返回 {}。"""
@@ -42,13 +45,32 @@ _CFG = _read_user_config()
 HOME = os.environ.get("DIGEST_HOME") or _CFG.get("out_dir") or "/home/ysgz/Documents/期刊速览"
 GH_ROOT = os.environ.get("DIGEST_GH_ROOT") or _CFG.get("gh_dir") or "/home/ysgz/WorkBuddy/2026-12-05-04-36-14"
 
-NEWS_RSS = "https://daily.juya.uk/rss.xml"
-NEWS_NAME = "AI 早报"
+# 资讯源：AIHOT（https://aihot.news）公开 JSON 接口。程序化同步/推送按官方文档用
+# JSON 接口（不要用给 Agent 的 Markdown 地址），必须带 Accept-Encoding: gzip。
+NEWS_API = "https://aihot.news/api/v1/items"
+NEWS_SITE = "https://aihot.news/"
+NEWS_NAME = "AIHOT 动态"
 NEWS_SHORT = "资讯"
 NEWS_COLOR = "#c026d3"
-# 这两个默认值在 main() 里按实际 outdir 重建（--news-cache-xml/--news-cache-json 可显式覆盖）
-NEWS_CACHE_XML = os.path.join(HOME, ".work", "news_juya.xml")
-NEWS_CACHE_JSON = os.path.join(HOME, "data", "news-juya.json")
+NEWS_UA = "aihot-api/2.0.0"
+NEWS_MODE = "all"       # 全部公开动态（含精选与未精选）
+NEWS_WINDOW = "24h"     # 过去 24 小时
+NEWS_PAGE_LIMIT = 100   # 单页条数上限
+NEWS_MAX_PAGES = 50     # 翻页安全上限（每次运行实际只发几页，远低于 150 次/小时的限流）
+BJ_TZ = dt.timezone(dt.timedelta(hours=8))
+# AIHOT 分类键 → 页面中文标签（与 aihot.news 站点分类一致）
+NEWS_CAT_LABELS = {
+    "ai-models": "模型",
+    "ai-products": "产品",
+    "industry": "行业",
+    "paper": "论文",
+    "tip": "教程",
+    "opinion": "观点",
+}
+NEWS_CAT_ORDER = ["模型", "产品", "行业", "论文", "教程", "观点"]
+# 两个缓存默认值在 main() 里按实际 outdir 重建（--news-cache-raw/--news-cache-json 可显式覆盖）
+NEWS_CACHE_RAW = os.path.join(HOME, ".work", "aihot_items.json")
+NEWS_CACHE_JSON = os.path.join(HOME, "data", "news-aihot.json")
 
 # 注入到每份来源页（只进合集的内嵌副本，不改原件）的窄屏样式。
 # 四份来源页共用同一套版式骨架：header.top > .wrap > .brand(h1 + .sub) + .searchbox + .btn，
@@ -284,15 +306,14 @@ def collect_entries(outdir, date):
 
 
 # ----------------------------------------------------------------------------
-# 资讯源：橘鸦 AI 早报（RSS）。每期是一天的资讯，正文按 h2 分类、h3 分条，
-# 条目带 #N 编号、若干段落和相关链接，这里解析成结构化条目后原生渲染。
+# 资讯源：AIHOT（https://aihot.news）公开 JSON 接口，抓过去 24 小时全部公开动态。
+# 文档：https://aihot.news/aihot-skill/README.md（也可直接看 https://aihot.news/api/v1/agent）。
+# - 程序化同步用 GET /api/v1/items?mode=all&window=24h&limit=100&by=timeline，
+#   按 page.nextCursor 翻页直到 hasMore=false；
+# - 请求必须带 Accept-Encoding: gzip（否则 406 compression_required），UA 用 aihot-api/2.0.0；
+# - 限流：同一 IP 每小时 150 次（本脚本每次运行只发几页请求）；
+# - 数据适用 AIHOT 公开使用规则：个人/公益/组织内部非商业免费，保留 attribution 与来源标注。
 # ----------------------------------------------------------------------------
-def _plain(s):
-    s = re.sub(r"<br\s*/?>", " ", s or "")
-    s = re.sub(r"<[^>]+>", "", s)
-    return re.sub(r"\s+", " ", html.unescape(s)).strip()
-
-
 def _host(url):
     try:
         return (urllib.parse.urlsplit(url).hostname or url).replace("www.", "")
@@ -300,227 +321,312 @@ def _host(url):
         return url
 
 
-def _parse_issue(enc):
-    """把一期正文拆成 [(section, item)]；概览（目录）丢弃，其余按 h3 取正文。"""
-    items, sections = [], []
-    parts = re.split(r"<h2[^>]*>(.*?)</h2>", enc or "", flags=re.S)
-    for i in range(1, len(parts), 2):
-        name = _plain(parts[i])
-        body = parts[i + 1] if i + 1 < len(parts) else ""
-        if not name or name == "概览" or "<h3" not in body:
-            continue
-        if name not in sections:
-            sections.append(name)
-        chunks = re.split(r"<h3[^>]*>(.*?)</h3>", body, flags=re.S)
-        for j in range(1, len(chunks), 2):
-            head = chunks[j]
-            blk = chunks[j + 1] if j + 1 < len(chunks) else ""
-            m = re.search(r"<code>#(\d+)</code>", head)
-            num = int(m.group(1)) if m else 0
-            title = re.sub(r"\s*#\d+\s*$", "", _plain(head)).strip()
-            if not title:
+def _iso_dt(s):
+    """ISO8601（Z 结尾）→ 北京时间 datetime；失败返回 None。"""
+    if not s:
+        return None
+    try:
+        d = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d.astimezone(BJ_TZ)
+    except Exception:
+        return None
+
+
+def _api_get(url, timeout=30):
+    """请求 AIHOT JSON 接口：gzip 解压、429 按 Retry-After 重试、其它错误重试 1 次。"""
+    last = None
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": NEWS_UA,
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                return json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 429 and attempt < 3:
+                wait = 2.0
+                try:
+                    wait = max(1.0, min(30.0, float(e.headers.get("Retry-After") or 2)))
+                except Exception:
+                    pass
+                time.sleep(wait)
                 continue
-            lm = re.search(r'<a[^>]+href="([^"]+)"', head)
-            link = lm.group(1) if lm else ""
-            paras = [_plain(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", blk, flags=re.S)]
-            paras = [p for p in paras if p and not p.rstrip("：: ").endswith("相关链接")]
-            links = [u for u in dict.fromkeys(re.findall(r'<a[^>]+href="([^"]+)"', blk))
-                     if u.startswith("http")]
-            if not link and links:
-                link = links[0]
-            items.append({"num": num, "section": name, "title": title, "link": link,
-                          "paras": paras, "links": links[:4]})
-    return items, sections
+            if e.code >= 500 and attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise
+        except Exception as e:
+            last = e
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise
+    raise last
+
+
+def _norm_aihot_item(x):
+    """把 AIHOT 的 Item 归一化成页面内部卡片结构。"""
+    links = x.get("links") or {}
+    src = x.get("source") or {}
+    attr = x.get("attribution") or {}
+    cat = (x.get("category") or "").strip()
+    disc = _iso_dt(x.get("discoveredAt") or x.get("publishedAt"))
+    pub = _iso_dt(x.get("publishedAt"))
+    title = (x.get("title") or x.get("originalTitle") or "").strip()
+    summary = (x.get("summary") or "").strip()
+    link = (links.get("aihot") or links.get("original") or "").strip()
+    orig = (links.get("original") or "").strip()
+    return {
+        "id": x.get("id") or "",
+        "section": NEWS_CAT_LABELS.get(cat, cat or "其他"),
+        "cat": cat,
+        "title": title,
+        "link": link,
+        "orig": orig if orig != link else "",
+        "paras": [summary] if summary else [],
+        "source": (src.get("name") or "").strip(),
+        "time": disc.strftime("%m-%d %H:%M") if disc else "",
+        "ts": int(disc.timestamp() * 1000) if disc else 0,
+        "pub_time": pub.strftime("%m-%d %H:%M") if pub else "",
+        "selected": bool(x.get("selected")),
+        "score": x.get("score"),
+        "reason": (x.get("reason") or "").strip(),
+        "attr_name": attr.get("name") or "AIHOT",
+        "attr_url": attr.get("url") or link,
+    }
 
 
 def fetch_news(date, timeout=30):
-    """抓 RSS 并解析。失败则退回本地缓存（页面标注 stale），都拿不到返回 None。"""
-    raw, stale, err = None, False, ""
+    """翻页抓过去 24 小时时间窗口内的全部公开动态。失败退回本地缓存（stale=True），都拿不到返回 None。"""
+    raw_pages, stale, err, cached_at = [], False, "", ""
     try:
-        req = urllib.request.Request(
-            NEWS_RSS, headers={"User-Agent": "Mozilla/5.0 (compatible; DailyDigest/1.0)"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8", "replace")
-    except Exception as e:  # 网络/超时/证书等一律退缓存
+        cursor, pages = "", 0
+        while pages < NEWS_MAX_PAGES:
+            q = [("mode", NEWS_MODE), ("window", NEWS_WINDOW),
+                 ("limit", str(NEWS_PAGE_LIMIT)), ("by", "timeline")]
+            if cursor:
+                q.append(("cursor", cursor))
+            d = _api_get(NEWS_API + "?" + urllib.parse.urlencode(q), timeout=timeout)
+            its = d.get("items") or []
+            pg = d.get("page") or {}
+            raw_pages.append(its)
+            pages += 1
+            cursor = pg.get("nextCursor") or ""
+            if not pg.get("hasMore") or not cursor or not its:
+                break
+            time.sleep(0.15)  # 温和翻页，远低于每分钟 60 次的限流
+    except Exception as e:  # 网络/超时/证书/限流等一律退缓存
         err = f"{type(e).__name__}: {e}"
-        if os.path.exists(NEWS_CACHE_XML):
-            with open(NEWS_CACHE_XML, encoding="utf-8") as f:
-                raw = f.read()
-            stale = True
+        if os.path.exists(NEWS_CACHE_RAW):
+            try:
+                with open(NEWS_CACHE_RAW, encoding="utf-8") as f:
+                    cd = json.load(f)
+                raw_pages = cd.get("pages") or []
+                cached_at = cd.get("fetched_at") or ""
+                stale = True
+            except Exception:
+                raw_pages = []
+        if stale and raw_pages:
+            pass
+        elif os.path.exists(NEWS_CACHE_JSON):
+            try:
+                with open(NEWS_CACHE_JSON, encoding="utf-8") as f:
+                    saved = json.load(f)
+                saved["stale"] = True
+                saved["error"] = err
+                return saved
+            except Exception:
+                print(f"WARN 资讯抓取失败且无缓存：{err}", file=sys.stderr)
+                return None
         else:
             print(f"WARN 资讯抓取失败且无缓存：{err}", file=sys.stderr)
             return None
 
+    items, seen = [], set()
+    for page_items in raw_pages:
+        for x in page_items or []:
+            it = _norm_aihot_item(x)
+            if not it["title"] or it["id"] in seen:
+                continue
+            seen.add(it["id"])
+            items.append(it)
+    items.sort(key=lambda z: (-(z["ts"] or 0),))  # 发现时间倒序，同时间保持接口原顺序
+    if not items:
+        print("WARN AIHOT 返回里没有可用条目", file=sys.stderr)
+        return None
+
     if not stale:
         try:
-            os.makedirs(os.path.dirname(NEWS_CACHE_XML), exist_ok=True)
-            with open(NEWS_CACHE_XML, "w", encoding="utf-8") as f:
-                f.write(raw)
+            os.makedirs(os.path.dirname(NEWS_CACHE_RAW), exist_ok=True)
+            with open(NEWS_CACHE_RAW, "w", encoding="utf-8") as f:
+                json.dump({"fetched_at": dt.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M"),
+                           "query": {"mode": NEWS_MODE, "window": NEWS_WINDOW, "limit": NEWS_PAGE_LIMIT},
+                           "pages": raw_pages}, f, ensure_ascii=False)
         except Exception:
             pass
 
-    try:
-        ch = ET.fromstring(raw).find("channel")
-    except Exception as e:
-        err = err or f"parse: {e}"
-        print(f"WARN RSS 解析失败：{e}", file=sys.stderr)
-        return None
-
-    enc_ns = "{http://purl.org/rss/1.0/modules/content/}encoded"
-    issues = []
-    for it in ch.findall("item"):
-        enc = it.find(enc_ns)
-        items, sections = _parse_issue(enc.text if enc is not None else "")
-        if not items:
-            continue
-        issues.append({
-            "date": _plain(it.findtext("title")) or "",
-            "url": (it.findtext("link") or "").strip(),
-            "pub": (it.findtext("pubDate") or "").strip(),
-            "sections": sections,
-            "items": items,
-        })
-    issues.sort(key=lambda x: x["date"], reverse=True)
-    if not issues:
-        print("WARN RSS 里没有可用条目", file=sys.stderr)
-        return None
-
-    data = {"issues": issues, "stale": stale, "error": err,
-            "fetched_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
-    try:
-        os.makedirs(os.path.dirname(NEWS_CACHE_JSON), exist_ok=True)
-        with open(NEWS_CACHE_JSON, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception:
-        pass
+    cats = [it["section"] for it in items]
+    sections = [c for c in NEWS_CAT_ORDER if c in cats]
+    sections += [c for c in dict.fromkeys(cats) if c not in sections]
+    counts = {}
+    for it in items:
+        counts[it["section"]] = counts.get(it["section"], 0) + 1
+    times = [it["ts"] for it in items if it["ts"]]
+    fetched_at = cached_at if stale else dt.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M")
+    data = {
+        "items": items,
+        "sections": sections,
+        "counts": counts,
+        "selected": sum(1 for it in items if it["selected"]),
+        "pages": len([p for p in raw_pages if p]),
+        "window": NEWS_WINDOW,
+        "range": {
+            "from": dt.datetime.fromtimestamp(min(times) / 1000, BJ_TZ).strftime("%m-%d %H:%M") if times else "",
+            "to": dt.datetime.fromtimestamp(max(times) / 1000, BJ_TZ).strftime("%m-%d %H:%M") if times else "",
+        },
+        "stale": stale,
+        "error": err,
+        "fetched_at": fetched_at,
+    }
+    if not stale:
+        try:
+            os.makedirs(os.path.dirname(NEWS_CACHE_JSON), exist_ok=True)
+            with open(NEWS_CACHE_JSON, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except Exception:
+            pass
     return data
 
 
-def _issue_label(issue_date, date):
-    """期号标签：当期返回「今日」，其余返回「12 月 13 日」。"""
-    if not issue_date:
-        return "—"
-    if issue_date == date:
-        return "今日"
-    try:
-        d = dt.date.fromisoformat(issue_date)
-        return f"{d.month} 月 {d.day} 日"
-    except Exception:
-        return issue_date
-
-
 def render_news_pane(news, date):
-    """资讯标签页：全部期号原生渲染（默认只显示最新一期），带日期/分类/关键词筛选。"""
-    if not news or not news.get("issues"):
-        return ('<div class="news"><div class="aggempty">今天没取到「橘鸦 AI 早报」：'
-                'RSS 抓取失败且本地没有可用缓存。</div></div>')
+    """资讯标签页：AIHOT 过去 24 小时全部公开动态，原生渲染，带分类/精选/关键词筛选。"""
+    if not news or not news.get("items"):
+        return ('<div class="news"><div class="aggempty">今天没取到「AIHOT 动态」：'
+                '接口抓取失败且本地没有可用缓存。</div></div>')
 
-    issues = news["issues"]
-    latest = issues[0]
-    opts = []
-    for it in issues:
-        tag = "今日" if it["date"] == date else it["date"]
-        opts.append(f'<option value="{html.escape(it["date"])}">{html.escape(tag)}'
-                    f'（{len(it["items"])} 条）</option>')
+    items = news["items"]
+    counts = news.get("counts") or {}
+    sections = news.get("sections") or []
+    sel_n = news.get("selected", 0)
+    rng = news.get("range") or {}
 
-    blocks = []
-    for it in issues:
-        cards = []
-        for n in it["items"]:
-            ps = "".join(f"<p>{html.escape(p)}</p>" for p in n["paras"])
-            ps_html = f'<div class="nps">{ps}</div>' if ps else ""
-            links_html = ""
-            if n["links"]:
-                ls = "".join(
-                    f'<a href="{html.escape(u)}" target="_blank" rel="noopener">'
-                    f'{html.escape(_host(u))}</a>' for u in n["links"][:3])
-                links_html = f'<div class="nlinks">相关：{ls}</div>'
-            hay = html.escape(" ".join([n["title"], n["section"], " ".join(n["paras"])]).lower())
-            num = f'#{n["num"]}' if n["num"] else "·"
-            cards.append(
-                f'<article class="ncard" data-sec="{html.escape(n["section"])}" data-text="{hay}">'
-                f'<div class="nhead"><span class="nnum">{num}</span>'
-                f'<h3 class="ntitle"><a href="{html.escape(n["link"])}" target="_blank" '
-                f'rel="noopener">{html.escape(n["title"])}</a></h3></div>'
-                f'<div class="nmeta"><span class="am atag">{html.escape(n["section"])}</span></div>'
-                f'{ps_html}{links_html}</article>'
-            )
-        head = (
-            f'<div class="nissue-head"><b>{html.escape(NEWS_NAME)} {html.escape(it["date"])}</b>'
-            f'<a href="{html.escape(it["url"])}" target="_blank" rel="noopener">整期原文 ↗</a></div>'
+    cards = []
+    for n in items:
+        ps = "".join(f"<p>{html.escape(p)}</p>" for p in n["paras"])
+        ps_html = f'<div class="nps">{ps}</div>' if ps else ""
+        links_html = ""
+        if n["orig"]:
+            links_html = (f'<div class="nlinks">原文：<a href="{html.escape(n["orig"])}" '
+                          f'target="_blank" rel="noopener">{html.escape(_host(n["orig"]))}</a></div>')
+        meta = [f'<span class="am atag">{html.escape(n["section"])}</span>']
+        if n["selected"]:
+            meta.append('<span class="am npick">精选</span>')
+        if n["source"]:
+            meta.append(f'<span class="am">{html.escape(n["source"])}</span>')
+        if n["time"]:
+            tip = f'原始发布：{n["pub_time"]}' if n["pub_time"] else ""
+            meta.append(f'<span class="am" title="{html.escape(tip)}">{html.escape(n["time"])}</span>')
+        hay = html.escape(" ".join([n["title"], n["section"], n["source"], " ".join(n["paras"])]).lower())
+        cards.append(
+            f'<article class="ncard" data-sec="{html.escape(n["section"])}" '
+            f'data-sel="{1 if n["selected"] else 0}" data-text="{hay}">'
+            f'<div class="nhead"><span class="nnum">·</span>'
+            f'<h3 class="ntitle"><a href="{html.escape(n["link"])}" target="_blank" '
+            f'rel="noopener">{html.escape(n["title"])}</a></h3></div>'
+            f'<div class="nmeta">{"".join(meta)}</div>'
+            f'{ps_html}{links_html}</article>'
         )
-        hidden = "" if it is latest else " hidden"
-        blocks.append(f'<div class="nissue" data-issue="{html.escape(it["date"])}"{hidden}>'
-                      f'{head}{"".join(cards)}</div>')
+
+    head = (
+        f'<div class="nissue-head"><b>{html.escape(NEWS_NAME)} · 过去 24 小时全部公开动态</b>'
+        f'<a href="{html.escape(NEWS_SITE)}" target="_blank" rel="noopener">打开 aihot.news ↗</a></div>'
+    )
 
     note = ""
     if news.get("stale"):
-        note = (f'<div class="nstale">RSS 抓取失败（{html.escape(news.get("error") or "")}），'
+        note = (f'<div class="nstale">AIHOT 抓取失败（{html.escape(news.get("error") or "")}），'
                 f'显示 {html.escape(news.get("fetched_at") or "")} 的本地缓存。</div>')
     elif news.get("error"):
-        note = f'<div class="nstale">RSS 抓取异常：{html.escape(news["error"])}</div>'
+        note = f'<div class="nstale">AIHOT 抓取异常：{html.escape(news["error"])}</div>'
 
+    opts = "".join(
+        f'<option value="{html.escape(s)}">{html.escape(s)}（{counts.get(s, 0)}）</option>'
+        for s in sections)
     bar = (
         '<div class="nbar">'
-        '<input id="newsQ" type="search" placeholder="搜索标题 / 正文" autocomplete="off">'
-        f'<select id="newsDate">{"".join(opts)}</select>'
-        '<select id="newsSec"><option value="all">全部分类</option></select>'
-        f'<span class="aggn" id="newsCount">{len(latest["items"])} 条</span>'
+        '<input id="newsQ" type="search" placeholder="搜索标题 / 摘要 / 来源" autocomplete="off">'
+        f'<select id="newsSec"><option value="all">全部分类（{len(items)}）</option>{opts}</select>'
+        '<select id="newsPick"><option value="all">全部动态</option><option value="1">仅精选</option></select>'
+        f'<span class="aggn" id="newsCount">{len(items)} 条</span>'
         '</div>'
     )
-    foot = (f'<div class="nfoot">来源：<a href="https://daily.juya.uk/" target="_blank" '
-            f'rel="noopener">daily.juya.uk</a> · RSS 同步于 {html.escape(news.get("fetched_at") or "")}'
-            f' · 共 {len(issues)} 期 / {sum(len(i["items"]) for i in issues)} 条，可选日期回看</div>')
-    return f'<div class="news">{bar}{note}{"".join(blocks)}{foot}</div>'
+    rng_txt = f'{rng.get("from", "")} ~ {rng.get("to", "")}' if rng.get("from") else ""
+    foot = (
+        f'<div class="nfoot">来源：<a href="{html.escape(NEWS_SITE)}" target="_blank" '
+        f'rel="noopener">AIHOT（aihot.news）</a> · 过去 24 小时全部公开动态（mode=all，其中精选 {sel_n} 条）'
+        f' · 抓取于 {html.escape(news.get("fetched_at") or "")}（北京时间）'
+        + (f' · 覆盖 {html.escape(rng_txt)}' if rng_txt else '')
+        + f' · 共 {len(items)} 条 / {news.get("pages", 1)} 页，按发现时间倒序；标题指向 AIHOT 站内阅读页，'
+        '原文链接与 attribution 已保留。数据适用 AIHOT 公开使用规则，仅限个人非商业、公益非商业与组织内部使用。</div>'
+    )
+    return f'<div class="news">{bar}{note}{head}{"".join(cards)}{foot}</div>'
 
 
-def _news_cards_for_agg(items, issue_date, date):
-    """汇总页里的资讯卡片：不参与评分排名，用 #N 作序号。"""
+def _news_cards_for_agg(items):
+    """汇总页里的资讯卡片：不参与评分排名，按发现时间倒序原样列出。"""
     cards = []
-    label = _issue_label(issue_date, date)
     for n in items:
         ps = "".join(f"<p>{html.escape(p)}</p>" for p in n["paras"])
         ps_html = f'<div class="anps">{ps}</div>' if ps else ""
         links_html = ""
-        if n["links"]:
-            ls = "".join(f'<a href="{html.escape(u)}" target="_blank" rel="noopener">'
-                         f'{html.escape(_host(u))}</a>' for u in n["links"][:2])
-            links_html = f'<div class="nlinks">相关：{ls}</div>'
-        else:
-            links_html = (f'<a class="alink" href="{html.escape(n["link"])}" target="_blank" '
-                          f'rel="noopener">原文 ↗</a>' if n["link"] else "")
-        hay = html.escape(" ".join([n["title"], n["section"], " ".join(n["paras"])]).lower())
-        num = f'#{n["num"]}' if n["num"] else "·"
+        if n["orig"]:
+            links_html = (f'<a class="alink" href="{html.escape(n["orig"])}" target="_blank" '
+                          f'rel="noopener">原文 ↗</a>')
+        meta = [f'<span class="am atag">{html.escape(n["section"])}</span>']
+        if n["selected"]:
+            meta.append('<span class="am npick">精选</span>')
+        if n["source"]:
+            meta.append(f'<span class="am">{html.escape(n["source"])}</span>')
+        if n["time"]:
+            meta.append(f'<span class="am">{html.escape(n["time"])}</span>')
+        hay = html.escape(" ".join([n["title"], n["section"], n["source"], " ".join(n["paras"])]).lower())
         cards.append(
             f'<article class="aggcard" data-src="news" data-group="news" data-score="0" '
             f'data-text="{hay}">'
-            f'<div class="arank">{num}</div><div class="abody">'
+            f'<div class="arank">·</div><div class="abody">'
             f'<div class="ahead"><span class="asrc" style="color:{NEWS_COLOR}">资讯</span>'
             f'<h3 class="atitle"><a href="{html.escape(n["link"])}" target="_blank" '
             f'rel="noopener">{html.escape(n["title"])}</a></h3></div>'
-            f'<div class="ameta"><span class="am atag">{html.escape(n["section"])}</span>'
-            f'<span class="am">早报 {html.escape(label)}</span></div>'
+            f'<div class="ameta">{"".join(meta)}</div>'
             f'{ps_html}{links_html}</div></article>'
         )
     return cards
 
 
 def render_agg(entries, news=None, date=""):
-    """汇总标签页：资讯在最前（按期、不排名），其后四源混排按得分降序。"""
-    latest = news["issues"][0] if news and news.get("issues") else None
-    if not entries and not latest:
+    """汇总标签页：资讯在最前（过去 24h 全量、不排名），其后四源混排按得分降序。"""
+    news_items = news["items"] if news and news.get("items") else None
+    if not entries and not news_items:
         return '<div class="agg"><div class="aggempty">今天五个源都没有新内容。</div></div>'
 
     counts = {}
     for e in entries:
         counts[e["key"]] = counts.get(e["key"], 0) + 1
 
-    total = len(entries) + (len(latest["items"]) if latest else 0)
+    total = len(entries) + (len(news_items) if news_items else 0)
     chips = [f'<button class="achip on" data-src="all">全部 {total}</button>']
-    if latest:
+    if news_items:
         chips.append(
             f'<button class="achip" data-src="news"><i style="background:{NEWS_COLOR}"></i>'
-            f'资讯 {len(latest["items"])}</button>'
+            f'资讯 {len(news_items)}</button>'
         )
     for src in SOURCES:
         n = counts.get(src["key"], 0)
@@ -531,13 +637,13 @@ def render_agg(entries, news=None, date=""):
             )
 
     parts = []
-    if latest:
+    if news_items:
+        sel_n = news.get("selected", 0)
         parts.append(
             f'<div class="aggsec" data-group="news"><b>今日资讯</b>'
-            f'<span>AI 早报 {html.escape(_issue_label(latest["date"], date))} · '
-            f'{len(latest["items"])} 条</span></div>'
+            f'<span>AIHOT 过去 24 小时全部动态 · {len(news_items)} 条（精选 {sel_n}）</span></div>'
         )
-        parts.extend(_news_cards_for_agg(latest["items"], latest["date"], date))
+        parts.extend(_news_cards_for_agg(news_items))
     if entries:
         parts.append(
             f'<div class="aggsec" data-group="ranked"><b>四源精读</b>'
@@ -611,8 +717,7 @@ def build(outdir, date):
 
     entries = collect_entries(outdir, date)
     news = fetch_news(date)
-    latest_news = news["issues"][0] if news and news.get("issues") else None
-    news_items = latest_news["items"] if latest_news else []
+    news_items = news["items"] if news and news.get("items") else []
 
     # 默认标签：有汇总内容时落到汇总，否则优先有内容的、篇数最多的那个源
     with_papers = [i for i in ready if (i["stats"] or {}).get("papers")]
@@ -639,13 +744,12 @@ def build(outdir, date):
             f'<span class="lbl-full">今日汇总</span><span class="lbl-short">汇总</span>'
             f'<span class="chip">{n_agg} 条</span></button>'
         )
-    if news:
-        issue_chip = (_issue_label(latest_news["date"], date) if latest_news else "—")
+    if news_items:
         tabs.append(
             f'<button class="tab" data-key="news" role="tab" aria-selected="false">'
             f'<i class="dot" style="background:{NEWS_COLOR}"></i>'
             f'<span class="lbl-full">{NEWS_NAME}</span><span class="lbl-short">{NEWS_SHORT}</span>'
-            f'<span class="chip">{html.escape(issue_chip)}</span></button>'
+            f'<span class="chip">{len(news_items)} 条</span></button>'
         )
     for it in items:
         dot = f'<i class="dot" style="background:{it["color"]}"></i>'
@@ -660,7 +764,7 @@ def build(outdir, date):
         panes.append(
             f'<section class="pane" data-key="agg" hidden>{render_agg(entries, news, date)}</section>'
         )
-    if news:
+    if news_items:
         panes.append(
             f'<section class="pane" data-key="news" hidden>{render_news_pane(news, date)}</section>'
         )
@@ -837,6 +941,7 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
 .am.top {{ background:#fef3c7; color:#92400e; }}
 .am.up {{ background:#ecfdf5; color:#047857; }}
 .am.atag {{ background:#eef2ff; color:#4338ca; }}
+.am.npick {{ background:#fdf4ff; color:#a21caf; }}
 .adet {{ margin-top:7px; }}
 .adet summary {{ font-size:11.5px; color:var(--accent); cursor:pointer; list-style:none; }}
 .adet summary::-webkit-details-marker {{ display:none; }}
@@ -865,7 +970,7 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
 .aggsec b {{ font-size:12.5px; color:#374151; font-weight:650; }}
 .aggsec[hidden] {{ display:none; }}
 
-/* —— 资讯：橘鸦 AI 早报（原生渲染，按期/分类/关键词筛选） —— */
+/* —— 资讯：AIHOT 24 小时动态（原生渲染，按分类/精选/关键词筛选） —— */
 .news {{
   flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch;
   background:var(--panel); padding:8px 12px 20px;
@@ -879,11 +984,10 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
   padding:0 9px; font:inherit; font-size:12.5px; color:var(--ink); background:#fff;
 }}
 #newsQ:focus {{ outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(37,99,235,.12); }}
-#newsDate, #newsSec {{
+#newsSec, #newsPick {{
   height:31px; max-width:46%; border:1px solid var(--line); border-radius:8px; padding:0 4px;
   font:inherit; font-size:12px; color:#4b5563; background:#fff; cursor:pointer;
 }}
-.nissue[hidden] {{ display:none; }}
 .nissue-head {{
   display:flex; align-items:baseline; justify-content:space-between; gap:8px;
   margin:2px 0 8px; font-size:12px; color:#6b7280;
@@ -903,7 +1007,7 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
 .ntitle {{ margin:0; font-size:14px; line-height:1.45; font-weight:650; }}
 .ntitle a {{ color:inherit; text-decoration:none; }}
 .ntitle a:hover {{ text-decoration:underline; }}
-.nmeta {{ display:flex; gap:4px; margin-top:5px; }}
+.nmeta {{ display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }}
 .nps, .anps {{ margin-top:5px; }}
 .nps p, .anps p {{ margin:0 0 4px; font-size:12.5px; line-height:1.62; color:#4b5563; }}
 .nps p:last-child, .anps p:last-child {{ margin-bottom:0; }}
@@ -934,7 +1038,7 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
   .news {{ padding:6px 8px 16px; }}
   .nbar {{ gap:5px; }}
   #newsQ {{ flex:1 1 100%; height:30px; font-size:12.5px; }}
-  #newsDate, #newsSec {{ flex:1 1 0; max-width:none; min-width:0; height:30px; font-size:11.5px; }}
+  #newsSec, #newsPick {{ flex:1 1 0; max-width:none; min-width:0; height:30px; font-size:11.5px; }}
   .nbar .aggn {{ margin-left:auto; }}
   .aggcard {{ padding:8px 9px; gap:6px; }}
   .ncard {{ padding:8px 10px; }}
@@ -1064,55 +1168,33 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
 }})();
 </script>
 <script>
-/* 资讯页筛选：切换期号、按分类与关键词过滤当前期 */
+/* 资讯页筛选：按分类、精选与关键词过滤 AIHOT 24 小时动态 */
 (function () {{
   var box = document.querySelector('.news');
   if (!box) return;
   var q = document.getElementById('newsQ');
-  var dsel = document.getElementById('newsDate');
   var ssel = document.getElementById('newsSec');
+  var psel = document.getElementById('newsPick');
   var cnt = document.getElementById('newsCount');
-  var issues = Array.prototype.slice.call(box.querySelectorAll('.nissue'));
+  var cards = Array.prototype.slice.call(box.querySelectorAll('.ncard'));
 
-  function curIssue() {{
-    return issues.filter(function (x) {{ return !x.hidden; }})[0] || issues[0];
-  }}
-  function rebuildSections() {{
-    var keep = ssel.value, seen = [];
-    var cards = curIssue() ? curIssue().querySelectorAll('.ncard') : [];
-    Array.prototype.forEach.call(cards, function (c) {{
-      var s = c.dataset.sec;
-      if (s && seen.indexOf(s) < 0) seen.push(s);
-    }});
-    var opts = ['<option value="all">全部分类</option>'];
-    seen.forEach(function (s) {{
-      opts.push('<option value="' + s + '">' + s + '</option>');
-    }});
-    ssel.innerHTML = opts.join('');
-    ssel.value = seen.indexOf(keep) >= 0 ? keep : 'all';
-  }}
   function apply() {{
-    var issue = curIssue();
-    if (!issue) return;
     var kws = (q.value || '').trim().toLowerCase().split(/\\s+/).filter(Boolean);
-    var sec = ssel.value || 'all';
+    var sec = ssel ? (ssel.value || 'all') : 'all';
+    var pick = psel ? psel.value : 'all';
     var n = 0;
-    Array.prototype.forEach.call(issue.querySelectorAll('.ncard'), function (c) {{
+    cards.forEach(function (c) {{
       var ok = (sec === 'all' || c.dataset.sec === sec)
+        && (pick === 'all' || c.dataset.sel === '1')
         && kws.every(function (k) {{ return (c.dataset.text || '').indexOf(k) >= 0; }});
       c.hidden = !ok;
       if (ok) n += 1;
     }});
     if (cnt) cnt.textContent = n + ' 条';
   }}
-  dsel.addEventListener('change', function () {{
-    issues.forEach(function (x) {{ x.hidden = x.dataset.issue !== dsel.value; }});
-    rebuildSections();
-    apply();
-  }});
-  ssel.addEventListener('change', apply);
-  q.addEventListener('input', apply);
-  rebuildSections();
+  if (ssel) ssel.addEventListener('change', apply);
+  if (psel) psel.addEventListener('change', apply);
+  if (q) q.addEventListener('input', apply);
   apply();
 }})();
 </script>
@@ -1128,8 +1210,10 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
     print(
         "STAT|"
         + "|".join(f'{it["key"]}={(it["stats"] or {}).get("papers", 0)}' for it in items)
-        + f"|news={len(news_items)}|news_issues={len(news['issues']) if news else 0}"
-        + f"|news_latest={(latest_news['date'] if latest_news else '-')}"
+        + f"|news={len(news_items)}|news_window={NEWS_WINDOW}"
+        + f"|news_selected={(news or {}).get('selected', 0)}"
+        + f"|news_pages={(news or {}).get('pages', 0)}"
+        + f"|news_fetched={(news or {}).get('fetched_at', '-')}"
         + f"|news_stale={int(bool(news and news.get('stale')))}|date={date}"
     )
     if news and news.get("stale"):
@@ -1138,25 +1222,28 @@ iframe {{ flex:1; width:100%; border:0; background:#fff; }}
 
 
 def main():
-    global GH_ROOT, NEWS_RSS, NEWS_CACHE_XML, NEWS_CACHE_JSON
+    global GH_ROOT, NEWS_API, NEWS_WINDOW, NEWS_CACHE_RAW, NEWS_CACHE_JSON
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", required=True)
     ap.add_argument("--outdir", default=HOME,
                     help="合集页与 arXiv/SCI/中文核心 三源产物所在目录（默认 %(default)s）")
     ap.add_argument("--gh-root", default=GH_ROOT,
                     help="GitHub 热门速览产物所在目录（默认 %(default)s）")
-    ap.add_argument("--news-rss", default=NEWS_RSS, help="资讯 RSS 地址")
-    ap.add_argument("--news-cache-xml", default=None,
-                    help="资讯 RSS 缓存 XML 路径（默认 <outdir>/.work/news_juya.xml）")
+    ap.add_argument("--news-api", default=NEWS_API, help="AIHOT 资讯接口地址（默认 %(default)s）")
+    ap.add_argument("--news-window", default=NEWS_WINDOW, choices=["24h", "7d"],
+                    help="AIHOT 时间窗口（默认 %(default)s，即过去 24 小时）")
+    ap.add_argument("--news-cache-raw", default=None,
+                    help="AIHOT 原始响应缓存路径（默认 <outdir>/.work/aihot_items.json）")
     ap.add_argument("--news-cache-json", default=None,
-                    help="资讯解析结果缓存 JSON 路径（默认 <outdir>/data/news-juya.json）")
+                    help="资讯归一化结果缓存路径（默认 <outdir>/data/news-aihot.json）")
     a = ap.parse_args()
     outdir = os.path.abspath(a.outdir)
     GH_ROOT = os.path.abspath(a.gh_root)
     SOURCES[3]["root"] = GH_ROOT
-    NEWS_RSS = a.news_rss
-    NEWS_CACHE_XML = os.path.abspath(a.news_cache_xml or os.path.join(outdir, ".work", "news_juya.xml"))
-    NEWS_CACHE_JSON = os.path.abspath(a.news_cache_json or os.path.join(outdir, "data", "news-juya.json"))
+    NEWS_API = a.news_api
+    NEWS_WINDOW = a.news_window
+    NEWS_CACHE_RAW = os.path.abspath(a.news_cache_raw or os.path.join(outdir, ".work", "aihot_items.json"))
+    NEWS_CACHE_JSON = os.path.abspath(a.news_cache_json or os.path.join(outdir, "data", "news-aihot.json"))
     out = build(outdir, a.date)
     sys.exit(0 if out else 1)
 

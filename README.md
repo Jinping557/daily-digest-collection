@@ -1,6 +1,6 @@
 # daily-digest-collection（每日速览合集）
 
-WorkBuddy / CodeBuddy 技能：把 **arXiv 预印本、SCI 期刊、中文核心期刊、GitHub 热门** 四条速览流水线串起来，每天合成一个可离线打开的单文件网页 `速览合集_<日期>.html`，内含六个标签页：**汇总 / AI 早报资讯 / GitHub 热门 / arXiv / SCI / 中文核心**。
+WorkBuddy / CodeBuddy 技能：把 **arXiv 预印本、SCI 期刊、中文核心期刊、GitHub 热门** 四条速览流水线串起来，每天合成一个可离线打开的单文件网页 `速览合集_<日期>.html`，内含六个标签页：**汇总 / AIHOT 动态 / GitHub 热门 / arXiv / SCI / 中文核心**。
 
 **自包含**：四条流水线的抓取与渲染脚本（含 SCI 期刊目录 xlsx）已全部内置在 `scripts/sources/`，单独安装本仓库即可完整运行，无需再安装其它 skill。**首次在新设备调用会先询问保存路径**（写入 `~/.daily-digest/config.json`），之后自动沿用。
 
@@ -11,8 +11,8 @@ WorkBuddy / CodeBuddy 技能：把 **arXiv 预印本、SCI 期刊、中文核心
    - SCI：中科院 1–4 区约 490 本计算机刊，自动剔除非论文条目并重编号
    - 中文核心：11 本北大核心计算机刊
    - GitHub 热门：新晋飙升 / 今日热榜 / 稳定走热 三个榜单，跨日去重
-2. 用 `scripts/build_combined.py` 把四份单源 HTML + 橘鸦 AI 早报 RSS 合成一个多标签单文件页面（iframe 隔离，零外部请求；RSS 失败自动退本地缓存并标注）。
-3. 给出统一口径的汇报：各源抓取/新增/有摘要/提炼成功数、最高分论文、热点标签、资讯要点、失败项。
+2. 用 `scripts/build_combined.py` 把四份单源 HTML + AIHOT 过去 24 小时全部公开动态合成一个多标签单文件页面（iframe 隔离，零外部请求；AIHOT 抓取失败自动退本地缓存并标注）。
+3. 给出统一口径的汇报：各源抓取/新增/有摘要/提炼成功数、最高分论文、热点标签、AIHOT 24h 动态要点、失败项。
 
 ## 目录结构
 
@@ -23,7 +23,7 @@ daily-digest-collection/
 │   └── reading-rules.md          # 精读卡片硬规则、评分校准、子 Agent 提示骨架、汇报模板
 └── scripts/
     ├── config.py                 # 用户级配置：保存路径等（check/show/get/set/reset）
-    ├── build_combined.py         # 六标签合集页合成（--date --outdir [--gh-root]）
+    ├── build_combined.py         # 六标签合集页合成（--date --outdir [--gh-root] [--news-window]）
     ├── prune_sci.py              # SCI 非论文条目剔除 + 全量重编号
     ├── verify_out.py             # 精读结果自检（profile: sci/arxiv/cn/gh）
     └── sources/                  # 内置四源流水线（自包含，路径基于 __file__ 解析）
@@ -59,7 +59,7 @@ python3 $SKILL/scripts/config.py reset          # 删除配置（下次调用会
 
 - Python 3.8+，仅标准库，无需 `pip install`
 - 无大模型 API Key 时精读走 `--reader model`（由当前对话模型完成）；有 Key 可在各源目录配 `.env` 并将 `reader` 设为 `api`
-- 网络需能访问 arXiv API、Crossref/OpenAlex/Semantic Scholar、万方 RSS、GitHub API、daily.juya.uk RSS
+- 网络需能访问 arXiv API、Crossref/OpenAlex/Semantic Scholar、万方 RSS、GitHub API、AIHOT 公开接口（https://aihot.news/api/v1/items，需 gzip）
 
 ## 安装
 
@@ -106,4 +106,5 @@ python $SKILL/scripts/verify_out.py --dir "$OUT/.work/enrich_sci" --profile sci
 
 - 去重索引（`~/.arxiv-digest/seen.json`、`~/.sci-digest/sci_seen.json`、`~/.journal-digest/seen.json`、`~/.github-digest/history.json`）由脚本自动维护，`export` 不写、`merge` 才写，不要手工删除。
 - `scripts/sources/` 是四个单源 skill 的打包快照；单源 skill 更新后可重新复制对应 `scripts/*.py` 与 `assets/` 覆盖。
-- 资讯来源为 [橘鸦 AI 早报](https://daily.juya.uk/rss.xml)，仅做聚合展示，版权归原作者所有。
+- 资讯来源为 [AIHOT](https://aihot.news) 公开 JSON 接口（`GET https://aihot.news/api/v1/items?mode=all&window=24h`，按 `page.nextCursor` 翻页取过去 24 小时**全部公开动态**，UA `aihot-api/2.0.0`，需 `Accept-Encoding: gzip`）；接口说明见 <https://aihot.news/aihot-skill/README.md>（也可直接看 <https://aihot.news/api/v1/agent>），**无需安装 AIHOT skill**。页面保留每条资讯的 AIHOT 站内链接、第三方原文链接与 attribution。数据适用 AIHOT 公开使用规则：个人非商业、公益非商业与组织内部使用免费，对外商业产品、公开镜像、批量公开再分发等需先取得 AIHOT 书面授权；第三方原文版权归原作者所有。
+- 资讯缓存：`<outdir>/.work/aihot_items.json` 存接口原始响应（失败时兜底），`<outdir>/data/news-aihot.json` 存归一化结果；合集页每次运行都会重新抓取过去 24 小时动态。

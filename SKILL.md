@@ -1,12 +1,12 @@
 ---
 name: daily-digest-collection
-description: 生成「每日速览合集」——按顺序跑 arXiv 预印本、SCI 期刊、中文核心期刊、GitHub 热门 四条速览流水线（export → 当前模型精读 → merge），再用 build_combined.py 合成一个含「汇总 / AI 早报资讯 / GitHub 热门 / arXiv / SCI / 中文核心」六个标签页的单文件网页。当用户提到每日速览合集、速览合集、每日速览、四源流水线、把 arXiv/SCI/中文核心/GitHub 合成一页、更新今天的合集页、跑今天的速览，或只重跑其中某一源后重新合成时使用。本 skill 已内置四个来源的抓取与单源渲染脚本（scripts/sources/），单独安装即可完整运行；首次在新设备调用时会先询问保存路径并写入 ~/.daily-digest/config.json。
-compatibility: Python 3.8+（仅标准库，无需 pip install）；四源脚本与 SCI 期刊目录（xlsx）已内置在 scripts/sources/，无需另装其它 skill；无大模型 API Key 时精读一律走 --reader model（当前对话模型自身）；保存路径等配置存于 ~/.daily-digest/config.json；网络需能访问 arXiv API、Crossref/OpenAlex/Semantic Scholar、万方 RSS、GitHub API 与 daily.juya.uk RSS。
+description: 生成「每日速览合集」——按顺序跑 arXiv 预印本、SCI 期刊、中文核心期刊、GitHub 热门 四条速览流水线（export → 当前模型精读 → merge），再用 build_combined.py 合成一个含「汇总 / AIHOT 动态 / GitHub 热门 / arXiv / SCI / 中文核心」六个标签页的单文件网页。当用户提到每日速览合集、速览合集、每日速览、四源流水线、把 arXiv/SCI/中文核心/GitHub 合成一页、更新今天的合集页、跑今天的速览，或只重跑其中某一源后重新合成时使用。本 skill 已内置四个来源的抓取与单源渲染脚本（scripts/sources/），单独安装即可完整运行；首次在新设备调用时会先询问保存路径并写入 ~/.daily-digest/config.json。
+compatibility: Python 3.8+（仅标准库，无需 pip install）；四源脚本与 SCI 期刊目录（xlsx）已内置在 scripts/sources/，无需另装其它 skill；无大模型 API Key 时精读一律走 --reader model（当前对话模型自身）；保存路径等配置存于 ~/.daily-digest/config.json；网络需能访问 arXiv API、Crossref/OpenAlex/Semantic Scholar、万方 RSS、GitHub API 与 AIHOT 公开接口（https://aihot.news/api/v1/items，需 gzip）。
 ---
 
 # 每日速览合集
 
-把四个来源当天的新内容，压成一份能五分钟扫完的中文单文件网页。页面一个文件六个标签页：**汇总**（四源归一化后按得分降序混排 + 最新一期资讯分组，带关键词/来源/最低分筛选）、**AI 早报资讯**（直接抓 RSS 原生渲染）、以及 **GitHub 热门 / arXiv / SCI / 中文核心** 四个源（iframe 隔离，各自搜索、徽标、筛选行原样保留）。
+把四个来源当天的新内容，压成一份能五分钟扫完的中文单文件网页。页面一个文件六个标签页：**汇总**（AIHOT 过去 24 小时全部动态 + 四源归一化后按得分降序混排，带关键词/来源/最低分筛选）、**AIHOT 动态**（直接调公开 JSON 接口抓过去 24 小时全部公开动态并原生渲染）、以及 **GitHub 热门 / arXiv / SCI / 中文核心** 四个源（iframe 隔离，各自搜索、徽标、筛选行原样保留）。
 
 ## 目录约定与配置
 
@@ -153,13 +153,13 @@ OUT=$(python3 ~/.workbuddy/skills/daily-digest-collection/scripts/config.py get 
 python ~/.workbuddy/skills/daily-digest-collection/scripts/build_combined.py --date $(date +%F) --outdir "$OUT"
 ```
 
-- 产物：`"$OUT"/速览合集_<DATE>.html`（单文件，零外部请求）。可选参数：`--gh-root`（GitHub 源目录，默认已指向 `GH_OUT`）、`--news-rss`、`--news-cache-xml`、`--news-cache-json`。
+- 产物：`"$OUT"/速览合集_<DATE>.html`（单文件，零外部请求）。可选参数：`--gh-root`（GitHub 源目录，默认已指向 `GH_OUT`）、`--news-api`（默认 `https://aihot.news/api/v1/items`）、`--news-window`（默认 `24h`）、`--news-cache-raw`、`--news-cache-json`。
 - **只用该脚本合成**：不要另写汇总逻辑，不要手工拼接四份 HTML。
 - 汇总标签：四源归一化后按得分降序混排，卡片含来源、中英文标题、期刊/期次/分区(含 TOP) 或星数/增速/语言/协议、作者单位、一句结论、默认展开的「问题/方法/结果/入选理由」（GitHub 为 问题/做法/上手/坑/入选理由）、可折叠的中英文摘要、原文链接；带关键词搜索（含摘要与作者）、来源筛选、最低分筛选。
-- 资讯标签：脚本合成时自行抓 `https://daily.juya.uk/rss.xml`，解析为每期条目后原生渲染，按 h2 分类、h3 分条，默认最新一期、可切最近 10 期、按分类与关键词筛选，页面标注 RSS 同步时间；不写 digest.json、不需 AI 精读，只把最新一期并入汇总的「今日资讯」分组（不参与评分排序）。资讯每日约北京时间 09:25 更新，05:30 跑时最新一期通常是前一天日期号，按实际日期标注即可，不要改标题日期。
+- 资讯标签：脚本合成时调用 AIHOT 公开 JSON 接口 `https://aihot.news/api/v1/items?mode=all&window=24h&limit=100&by=timeline`（UA `aihot-api/2.0.0`，必须带 `Accept-Encoding: gzip`；按 `page.nextCursor` 翻页到 `hasMore=false`，每次运行只发 3-5 页请求，远低于 150 次/小时的限流），抓取过去 24 小时**全部公开动态**（含精选与未精选，不筛选、不截断），归一化后原生渲染：分类中文标签（模型 / 产品 / 行业 / 论文 / 教程 / 观点）、来源媒体、发现时间、精选徽标、摘要、AIHOT 站内阅读链接与第三方原文链接，按发现时间倒序；页面支持按分类、仅精选、关键词筛选，并标注抓取时间与来源 AIHOT（aihot.news）。不写 digest.json、不需 AI 精读，全部资讯并入汇总的「今日资讯」分组（不参与评分排序）。**不需要安装 AIHOT skill**；接口说明见 <https://aihot.news/aihot-skill/README.md>（也可直接看 <https://aihot.news/api/v1/agent>）。数据适用 AIHOT 公开使用规则：个人非商业、公益非商业与组织内部使用免费，对外商业产品、公开镜像、批量公开再分发需授权；保留 attribution 与来源标注。
 - 某源当天无新内容：汇总只含其余源，该源标签照常显示空页；某源未生成页面：标签显示「未生成」；四源都未生成：脚本退出 1，不合成。
-- 资讯抓取失败：自动退回 `"$OUT"/.work/news_juya.xml` 本地缓存，页面顶部提示、打印 `WARN 资讯用本地缓存：<原因>` 且 `STAT` 里 `news_stale=1`；缓存也没有则不出现资讯标签、照常合成其余部分。两种情况都如实汇报。
-- 读 `STAT|arxiv=..|sci=..|cn=..|github=..|news=..|news_issues=..|news_latest=..|news_stale=..|date=..` 核对各源数量与资讯条数。
+- 资讯抓取失败：自动退回 `"$OUT"/.work/aihot_items.json` 原始响应缓存（没有则退 `"$OUT"/data/news-aihot.json` 归一化缓存），页面顶部提示、打印 `WARN 资讯用本地缓存：<原因>` 且 `STAT` 里 `news_stale=1`；缓存也没有则不出现资讯标签、照常合成其余部分。两种情况都如实汇报。
+- 读 `STAT|arxiv=..|sci=..|cn=..|github=..|news=..|news_window=24h|news_selected=..|news_pages=..|news_fetched=..|news_stale=..|date=..` 核对各源数量与资讯条数（`news` 为过去 24 小时全部动态条数，`news_selected` 为其中精选条数）。
 
 ## 异常处理速查
 
@@ -170,9 +170,9 @@ python ~/.workbuddy/skills/daily-digest-collection/scripts/build_combined.py --d
 | arXiv / SCI / 中文核心 新增 0 | 如实写「本期无新内容」，不拿 repeats 充数 |
 | SCI 命中 Issue Information 等 | `prune_sci.py` 整链重编号后再精读 |
 | 精读字段超长 / 自检硬错误 | 改短或改写后重跑自检到硬错误 0，再 merge |
-| 资讯 RSS 失败 | 退缓存（页面提示 + `news_stale=1`）；无缓存则无资讯标签，汇报说明 |
+| 资讯（AIHOT 接口）失败 / 429 | 脚本自带 gzip 与 `Retry-After` 重试；仍失败则退缓存（页面提示 + `news_stale=1`）；无缓存则无资讯标签，汇报说明 |
 | `build_combined.py` 找不到某源 | 检查产物名与目录是否匹配（GitHub 在 `GH_OUT`，可用 `--gh-root` 指定；默认自动读配置） |
 
 ## 汇报与交付
 
-按 `references/reading-rules.md` 第七节的七项口径向用户汇报（四源抓取/新增/有摘要/提炼成功数；最高分 3-5 篇；四源热点标签或榜单前 3；资讯最新期日期条数、3-5 条标题与是否用缓存；失败项；无新内容如实说明）。最后用 `present_files` 交付 `"$OUT"/速览合集_<DATE>.html`。
+按 `references/reading-rules.md` 第七节的七项口径向用户汇报（四源抓取/新增/有摘要/提炼成功数；最高分 3-5 篇；四源热点标签或榜单前 3；资讯（AIHOT 过去 24h）总条数、其中精选条数与分类分布、3-5 条最值得看的标题（优先精选）与是否用缓存；失败项；无新内容如实说明）。最后用 `present_files` 交付 `"$OUT"/速览合集_<DATE>.html`。
