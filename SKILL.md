@@ -1,7 +1,7 @@
 ---
 name: daily-digest-collection
-description: 生成「每日速览合集」——按顺序跑 arXiv 预印本、SCI 期刊、中文核心期刊、GitHub 热门 四条速览流水线（export → 当前模型精读 → merge），再用 build_combined.py 合成一个含「汇总 / AI 早报资讯 / GitHub 热门 / arXiv / SCI / 中文核心」六个标签页的单文件网页。当用户提到每日速览合集、速览合集、每日速览、四源流水线、把 arXiv/SCI/中文核心/GitHub 合成一页、更新今天的合集页、跑今天的速览，或只重跑其中某一源后重新合成时使用。底层抓取与单源渲染由 arxiv-digest、sci-journal-digest、journal-digest-cn、github-trending-digest 四个 skill 的脚本完成，本 skill 负责编排、精读规范、异常处理、合成与汇报。
-compatibility: Python 3.8+（仅标准库，无需 pip install），本机需已安装 arxiv-digest / sci-journal-digest / journal-digest-cn / github-trending-digest 四个 skill；无大模型 API Key 时精读一律走 --reader model（当前对话模型自身）；网络需能访问 arXiv API、Crossref/OpenAlex/Semantic Scholar、万方 RSS、GitHub API 与 daily.juya.uk RSS。
+description: 生成「每日速览合集」——按顺序跑 arXiv 预印本、SCI 期刊、中文核心期刊、GitHub 热门 四条速览流水线（export → 当前模型精读 → merge），再用 build_combined.py 合成一个含「汇总 / AI 早报资讯 / GitHub 热门 / arXiv / SCI / 中文核心」六个标签页的单文件网页。当用户提到每日速览合集、速览合集、每日速览、四源流水线、把 arXiv/SCI/中文核心/GitHub 合成一页、更新今天的合集页、跑今天的速览，或只重跑其中某一源后重新合成时使用。本 skill 已内置四个来源的抓取与单源渲染脚本（scripts/sources/），单独安装本 skill 即可完整运行；负责编排、精读规范、异常处理、合成与汇报。
+compatibility: Python 3.8+（仅标准库，无需 pip install）；四源脚本与 SCI 期刊目录（xlsx）已内置在 scripts/sources/，无需另装其它 skill；无大模型 API Key 时精读一律走 --reader model（当前对话模型自身）；网络需能访问 arXiv API、Crossref/OpenAlex/Semantic Scholar、万方 RSS、GitHub API 与 daily.juya.uk RSS。
 ---
 
 # 每日速览合集
@@ -16,12 +16,12 @@ compatibility: Python 3.8+（仅标准库，无需 pip install），本机需已
 | `GH_OUT` | `/home/ysgz/WorkBuddy/2026-12-05-04-36-14` | GitHub 热门速览的独立产物目录（与其他三源不同） |
 | `DATE` | `$(date +%F)` | 当天日期，一律命令获取，不要手写 |
 
-下文命令按默认目录书写；若用户指定了其它输出目录，替换对应的 `--outdir`（GitHub 仍是 `GH_OUT`）。`scripts/` 指本 skill 目录下的脚本。底层脚本位置默认为 `~/.workbuddy/skills/<name>/scripts/`。
+下文命令按默认目录书写；若用户指定了其它输出目录，替换对应的 `--outdir`（GitHub 仍是 `GH_OUT`）。`scripts/` 指本 skill 目录下的脚本；`scripts/sources/{arxiv,sci,cn,gh}/` 是内置的四条流水线脚本（从各单源 skill 打包而来，自包含、路径自解析）。若想跟随单源 skill 更新，把对应 `scripts/*.py` 与 `assets/` 重新复制到 `scripts/sources/<源>/` 与 `scripts/sources/assets/` 即可。
 
 ## 开工前确认
 
 1. `date +%F` 取当天日期。
-2. 四个底层脚本存在：`arxiv-digest`、`sci-journal-digest`、`journal-digest-cn`、`github-trending-digest`。
+2. 内置四源脚本存在：`scripts/sources/arxiv/arxiv_digest.py`、`scripts/sources/sci/sci_digest.py`、`scripts/sources/cn/journal_digest.py`、`scripts/sources/gh/github_digest.py`。
 3. 本机无大模型 API Key 时，精读一律 `--reader model`（当前模型自己写卡片），不要试图调用外部 LLM。
 4. 四条流水线**按顺序串行**：一条跑完再跑下一条，不要并行抓取。
 
@@ -36,10 +36,10 @@ compatibility: Python 3.8+（仅标准库，无需 pip install），本机需已
 
 ```bash
 # 1) export
-python ~/.workbuddy/skills/arxiv-digest/scripts/arxiv_digest.py --date $(date +%F) --reader model --stage export --outdir /home/ysgz/Documents/期刊速览
+python ~/.workbuddy/skills/daily-digest-collection/scripts/sources/arxiv/arxiv_digest.py --date $(date +%F) --reader model --stage export --outdir /home/ysgz/Documents/期刊速览
 # 2) 读 OUT/.work/enrich_arxiv/INSTRUCTIONS.md 与 task_XX.json，逐片写同目录 out_XX.json
 # 3) merge
-python ~/.workbuddy/skills/arxiv-digest/scripts/arxiv_digest.py --date $(date +%F) --reader model --stage merge --outdir /home/ysgz/Documents/期刊速览
+python ~/.workbuddy/skills/daily-digest-collection/scripts/sources/arxiv/arxiv_digest.py --date $(date +%F) --reader model --stage merge --outdir /home/ysgz/Documents/期刊速览
 ```
 
 - 字段：`idx`、`title_zh`、`one`、`problem`、`method`、`result`、`abstract_zh`、`tags`、`score`、`reason`。
@@ -52,13 +52,13 @@ python ~/.workbuddy/skills/arxiv-digest/scripts/arxiv_digest.py --date $(date +%
 
 ```bash
 # 1) export（约 490 本刊并发抓 Crossref/S2/OpenAlex，常见 20-40 分钟；放后台或长超时，不要中途打断）
-python ~/.workbuddy/skills/sci-journal-digest/scripts/sci_digest.py --date $(date +%F) --reader model --stage export --outdir /home/ysgz/Documents/期刊速览
+python ~/.workbuddy/skills/daily-digest-collection/scripts/sources/sci/sci_digest.py --date $(date +%F) --reader model --stage export --outdir /home/ysgz/Documents/期刊速览
 # 2) 【必做】检查并剔除非论文条目（见下）
 # 3) 读 OUT/.work/enrich_sci/INSTRUCTIONS.md 与 task_XX.json，逐片写 out_XX.json
 # 4) 自检
 python ~/.workbuddy/skills/daily-digest-collection/scripts/verify_out.py --dir /home/ysgz/Documents/期刊速览/.work/enrich_sci --profile sci
 # 5) merge
-python ~/.workbuddy/skills/sci-journal-digest/scripts/sci_digest.py --date $(date +%F) --reader model --stage merge --outdir /home/ysgz/Documents/期刊速览
+python ~/.workbuddy/skills/daily-digest-collection/scripts/sources/sci/sci_digest.py --date $(date +%F) --reader model --stage merge --outdir /home/ysgz/Documents/期刊速览
 ```
 
 **非论文条目清理（必须整链处理，不能只删卡片）**
@@ -83,10 +83,10 @@ Crossref 会把 `Issue Information`、`Editorial Board`、`Erratum`、`Corrigend
 
 ```bash
 # 1) export
-python ~/.workbuddy/skills/journal-digest-cn/scripts/journal_digest.py --date $(date +%F) --reader model --stage export --outdir /home/ysgz/Documents/期刊速览
+python ~/.workbuddy/skills/daily-digest-collection/scripts/sources/cn/journal_digest.py --date $(date +%F) --reader model --stage export --outdir /home/ysgz/Documents/期刊速览
 # 2) 读 OUT/.work/enrich_cn/INSTRUCTIONS.md 与 task_XX.json，逐片写 out_XX.json
 # 3) merge
-python ~/.workbuddy/skills/journal-digest-cn/scripts/journal_digest.py --date $(date +%F) --reader model --stage merge --outdir /home/ysgz/Documents/期刊速览
+python ~/.workbuddy/skills/daily-digest-collection/scripts/sources/cn/journal_digest.py --date $(date +%F) --reader model --stage merge --outdir /home/ysgz/Documents/期刊速览
 ```
 
 - 字段：`idx`、`one`、`problem`、`method`、`result`、`tags`、`score`、`reason`（无 `title_zh`/`abstract_zh`）。
@@ -101,10 +101,10 @@ python ~/.workbuddy/skills/journal-digest-cn/scripts/journal_digest.py --date $(
 
 ```bash
 # 1) export
-python3 ~/.workbuddy/skills/github-trending-digest/scripts/github_digest.py --date "$(date +%F)" --outdir /home/ysgz/WorkBuddy/2026-12-05-04-36-14 --reader model --stage export --batch-size 15 --readme-chars 1600
+python3 ~/.workbuddy/skills/daily-digest-collection/scripts/sources/gh/github_digest.py --date "$(date +%F)" --outdir /home/ysgz/WorkBuddy/2026-12-05-04-36-14 --reader model --stage export --batch-size 15 --readme-chars 1600
 # 2) 读 GH_OUT/.work/enrich_gh/INSTRUCTIONS.md 与 task_XX.json，逐片写 out_XX.json
 # 3) merge（默认 --limit 0，不做上限截断）
-python3 ~/.workbuddy/skills/github-trending-digest/scripts/github_digest.py --date "$(date +%F)" --outdir /home/ysgz/WorkBuddy/2026-12-05-04-36-14 --reader model --stage merge
+python3 ~/.workbuddy/skills/daily-digest-collection/scripts/sources/gh/github_digest.py --date "$(date +%F)" --outdir /home/ysgz/WorkBuddy/2026-12-05-04-36-14 --reader model --stage merge
 ```
 
 - 字段：`idx`、`one`、`problem`、`how`、`use`、`watch`、`tags`、`score`、`reason`。
